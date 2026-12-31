@@ -3,7 +3,7 @@ from __future__ import annotations
 from io import BytesIO
 import os
 from html import escape
-from typing import Any
+from typing import Any, Literal, cast
 
 import numpy as np
 from openai import OpenAI
@@ -318,7 +318,10 @@ with st.sidebar:
             matching = [c for c in right_columns if c.lower() == left_key.lower()]
             right_guess = matching[0] if matching else next((c for c in right_columns if any(token in c.lower() for token in ("orderid", "order_id", "order id", "customerid", "customer_id", "id"))), right_columns[0])
             right_key = st.selectbox("Matching key in this table", right_columns, index=right_columns.index(right_guess), key=f"join_right_{join_name}")
-            how = st.selectbox("Join type", ["outer", "left", "inner"], key=f"how_{join_name}")
+            how = cast(
+                Literal["outer", "left", "inner"],
+                st.selectbox("Join type", ["outer", "left", "inner"], key=f"how_{join_name}"),
+            )
             try:
                 base = base.merge(other, left_on=left_key, right_on=right_key, how=how,
                                   suffixes=("", f"_{len(joined_sources)+1}"))
