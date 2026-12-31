@@ -87,15 +87,34 @@ def sparkline(values: pd.Series, color: str) -> go.Figure:
 
 def read_upload(upload) -> list[tuple[str, pd.DataFrame]]:
     name = upload.name
+
+    def keep_if_valid(label: str, frame: pd.DataFrame) -> tuple[str, pd.DataFrame] | None:
+        frame = frame.dropna(axis=0, how="all").dropna(axis=1, how="all")
+        if frame.empty or len(frame.columns) == 0:
+            st.sidebar.warning(f"Skipped {label}: The file needs a header row and at least one data row.")
+            return None
+        return label, frame
+
     if name.lower().endswith(".csv"):
         try:
             frame = pd.read_csv(upload)
         except UnicodeDecodeError:
             upload.seek(0)
             frame = pd.read_csv(upload, encoding="latin-1")
-        return [(name, frame)]
+        except pd.errors.EmptyDataError:
+            st.sidebar.warning(f"Skipped {name}: The file needs a header row and at least one data row.")
+            return []
+        item = keep_if_valid(name, frame)
+        return [item] if item is not None else []
+
     book = pd.ExcelFile(upload)
-    return [(f"{name} Ã‚Â· {sheet}", pd.read_excel(book, sheet_name=sheet)) for sheet in book.sheet_names]
+    valid_tables = []
+    for sheet in book.sheet_names:
+        label = f"{name} / {sheet}"
+        item = keep_if_valid(label, pd.read_excel(book, sheet_name=sheet))
+        if item:
+            valid_tables.append(item)
+    return valid_tables
 
 
 def numeric_columns(frame: pd.DataFrame) -> list[str]:
@@ -256,9 +275,19 @@ if not tables:
     st.stop()
 
 table_names = [name for name, _ in tables]
+table_selection_key = "tables_to_analyse"
+previous_table_names = st.session_state.get("_previous_table_names", [])
+existing_selection = st.session_state.get(table_selection_key)
+if existing_selection is None:
+    st.session_state[table_selection_key] = list(table_names)
+else:
+    kept_selection = [name for name in existing_selection if name in table_names]
+    newly_available = [name for name in table_names if name not in previous_table_names]
+    st.session_state[table_selection_key] = list(dict.fromkeys(kept_selection + newly_available))
+st.session_state["_previous_table_names"] = list(table_names)
 with st.sidebar:
     st.markdown("#### Tables to analyse")
-    selected_tables = st.multiselect("Tables to analyse", table_names, default=table_names,
+    selected_tables = st.multiselect("Tables to analyse", table_names, key=table_selection_key,
                                      label_visibility="collapsed")
     day_first = st.checkbox("Dates are day-first (31/12/2026)", value=True)
     remove_duplicates = st.checkbox("Remove duplicate rows", value=False)
@@ -266,26 +295,33 @@ if not selected_tables:
     st.info("Choose at least one table in the sidebar.")
     st.stop()
 
-base_name = selected_tables[0]
+with st.sidebar:
+    base_name = st.selectbox("Main table", selected_tables, index=0)
 base = next(frame.copy() for name, frame in tables if name == base_name)
 base.columns = [str(c) for c in base.columns]
 joined_sources = [base_name]
 unjoined_sources = []
 with st.sidebar:
     with st.expander("Link tables", expanded=False):
-        for join_name in selected_tables[1:]:
+        join_names = [name for name in selected_tables if name != base_name]
+        if not join_names:
+            st.info("No secondary table is selected. Use the + in Upload data to add another CSV/Excel file, or select another workbook sheet under Tables to analyse.")
+        for join_name in join_names:
             other = next(frame.copy() for name, frame in tables if name == join_name)
             other.columns = [str(c) for c in other.columns]
-            common = sorted(set(base.columns) & set(other.columns))
-            if not common:
-                unjoined_sources.append((join_name, "No shared column names were found."))
-                st.warning(f"{join_name}: no shared column names found.")
-                continue
-            key_guess = next((c for c in common if any(token in c.lower() for token in ("orderid", "order_id", "order id", "customerid", "customer_id", "id"))), common[0])
-            key = st.selectbox(f"Shared key ? {join_name}", common, index=common.index(key_guess), key=f"join_{join_name}")
-            how = st.selectbox(f"Join type {join_name}", ["outer", "left", "inner"], key=f"how_{join_name}")
+            left_columns = list(base.columns)
+            right_columns = list(other.columns)
+            shared = sorted(set(left_columns) & set(right_columns))
+            left_guess = next((c for c in shared if any(token in c.lower() for token in ("orderid", "order_id", "order id", "customerid", "customer_id", "id"))), shared[0] if shared else left_columns[0])
+            default_left_index = left_columns.index(left_guess)
+            left_key = st.selectbox("Key in combined data", left_columns, index=default_left_index, key=f"join_left_{join_name}")
+            matching = [c for c in right_columns if c.lower() == left_key.lower()]
+            right_guess = matching[0] if matching else next((c for c in right_columns if any(token in c.lower() for token in ("orderid", "order_id", "order id", "customerid", "customer_id", "id"))), right_columns[0])
+            right_key = st.selectbox("Matching key in this table", right_columns, index=right_columns.index(right_guess), key=f"join_right_{join_name}")
+            how = st.selectbox("Join type", ["outer", "left", "inner"], key=f"how_{join_name}")
             try:
-                base = base.merge(other, on=key, how=how, suffixes=("", f"_{len(joined_sources)+1}"))
+                base = base.merge(other, left_on=left_key, right_on=right_key, how=how,
+                                  suffixes=("", f"_{len(joined_sources)+1}"))
                 joined_sources.append(join_name)
             except Exception as exc:
                 unjoined_sources.append((join_name, str(exc)))
@@ -317,15 +353,26 @@ with st.sidebar:
                     if isinstance(drange, tuple) and len(drange) == 2:
                         filtered = filtered[series.isna() | series.dt.date.between(drange[0], drange[1])]
             else:
-                options = sorted(series.dropna().astype(str).unique().tolist())
-                chosen = st.multiselect(col, options, default=options, key=f"filter_{col}")
-                filtered = filtered[series.isna() | series.astype(str).isin(chosen)]
+                unique_count = int(series.nunique(dropna=True))
+                description_like = any(word in col.lower() for word in ("description", "desc", "comment", "note", "details"))
+                if description_like or unique_count > 40:
+                    query = st.text_input(
+                        f"Contains text · {col}", key=f"filter_text_{col}",
+                        help="Search text in this column. Matching is case-insensitive.",
+                    ).strip()
+                    if query:
+                        matches = series.astype("string").str.contains(query, case=False, na=False, regex=False)
+                        filtered = filtered[matches | series.isna()]
+                else:
+                    options = sorted(series.dropna().astype(str).unique().tolist())
+                    chosen = st.multiselect(col, options, default=options, key=f"filter_{col}")
+                    filtered = filtered[series.isna() | series.astype(str).isin(chosen)]
 if page == "Dashboard":
     st.markdown("### Dashboard")
     with st.expander(f"Combined data: {len(filtered)} rows, {len(base.columns)} columns"):
         st.dataframe(filtered, use_container_width=True, hide_index=True)
     control_cols = st.columns([1, 1, 1.1])
-    measure_guess = next((c for word in ("revenue", "sales", "amount", "total") for c in numeric if word in c.lower()), numeric[0] if numeric else "(none)")
+    measure_guess = next((c for word in ("total_revenue", "total revenue", "revenue", "sales", "amount", "total") for c in numeric if word in c.lower()), numeric[0] if numeric else "(none)")
     with control_cols[0]:
         measure = st.selectbox("Measure", numeric or ["(none)"], index=(numeric.index(measure_guess) if numeric else 0), key="dash_metric")
     group_options = ["(row order)"] + cats + date_cols
@@ -552,9 +599,9 @@ if page == "Visualization Studio":
         group_candidates = [c for c in base.columns if c not in numeric]
     if not group_candidates:
         group_candidates = list(base.columns)
-    default_group = next((c for token in ("customer", "category", "region", "product")
+    default_group = next((c for token in ("city", "region", "category", "product", "customer")
                           for c in group_candidates if token in c.lower()), group_candidates[0])
-    default_value = next((c for token in ("revenue", "sales", "amount", "total")
+    default_value = next((c for token in ("total_revenue", "total revenue", "revenue", "sales", "amount", "total")
                           for c in numeric if token in c.lower()), numeric[0] if numeric else "(none)")
     with st.expander("Suggested charts", expanded=True):
         suggestions = []
@@ -606,8 +653,11 @@ if page == "Visualization Studio":
             else:
                 aggregate_details = filtered[group_by].fillna("Missing").astype(str).value_counts().head(12).to_dict()
             explain_prompt = (
-                "Explain this chart in plain language. State the strongest visible pattern, one caveat, and one useful follow-up. "
-                "Use only these aggregated chart settings and values; do not invent context.\n"
+                "Write a concise chart analysis in markdown using these headings: "
+                "## Data Analysis: [measure] by [group], ## Overview, ## Key Patterns and Observations, "
+                "## Facts vs. Hypotheses, and ## Follow-up. Give three evidence-based observations. "
+                "Separate measured facts from possible explanations, do not claim causation, and do not invent context. "
+                "Use only the aggregated chart values provided.\n"
                 f"Chart type: {chart_type}; group: {group_by}; measure: {chart_value}; aggregation: {aggregation}.\n"
                 f"Aggregated values: {aggregate_details}"
             )
