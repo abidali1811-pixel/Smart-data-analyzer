@@ -362,11 +362,19 @@ with st.sidebar:
                     ).strip()
                     if query:
                         matches = series.astype("string").str.contains(query, case=False, na=False, regex=False)
-                        filtered = filtered[matches | series.isna()]
+                        filtered = filtered[matches]
                 else:
                     options = sorted(series.dropna().astype(str).unique().tolist())
-                    chosen = st.multiselect(col, options, default=options, key=f"filter_{col}")
-                    filtered = filtered[series.isna() | series.astype(str).isin(chosen)]
+                    chosen = st.multiselect(
+                        col, options, default=[], key=f"filter_values_{col}",
+                        placeholder="All values - select to narrow",
+                    )
+                    if chosen:
+                        st.caption(f"Filtering to {len(chosen)} selected value(s).")
+                        filtered = filtered[series.astype(str).isin(chosen)]
+                    else:
+                        st.caption("All values included. Select one or more to filter.")
+    st.caption(f"{len(filtered):,} of {len(base):,} rows match the current filters.")
 if page == "Dashboard":
     st.markdown("### Dashboard")
     with st.expander(f"Combined data: {len(filtered)} rows, {len(base.columns)} columns"):
